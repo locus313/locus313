@@ -3,7 +3,7 @@
 #
 # Usage:
 #   ./scripts/organize-stars.sh           # process only unclassified repos
-#   ./scripts/organize-stars.sh --all     # re-process all starred repos
+#   ./scripts/organize-stars.sh --all     # reclassify all starred repos; preserve custom lists
 #   ./scripts/organize-stars.sh --dry-run # preview without making changes
 #
 # Requirements:
@@ -25,7 +25,7 @@ for arg in "$@"; do
         --all)     PROCESS_ALL=true ;;
         -h|--help)
             echo "Usage: $(basename "$0") [--all] [--dry-run]"
-            echo "  --all      Re-process all starred repos (default: new/unclassified only)"
+            echo "  --all      Reclassify all repos; preserve lists outside the classifier's categories"
             echo "  --dry-run  Preview changes without applying them"
             exit 0 ;;
         *) echo "Unknown option: $arg"; exit 1 ;;
@@ -357,68 +357,267 @@ classify_secondary() {
 # ---------------------------------------------------------------------------
 # API helpers
 # ---------------------------------------------------------------------------
-declare -A LIST_IDS        # list name  -> list ID
-declare -A CLASSIFIED_IDS  # repo ID    -> 1
+declare -A LIST_IDS             # list name -> list ID
+declare -A MANAGED_LIST_IDS     # managed list ID -> 1
+declare -A REPO_LIST_IDS        # repo ID -> newline-separated existing list IDs
+declare -A CLASSIFIED_IDS       # repo ID -> 1 when in a managed category
+CLASSIFIED_COUNT=0
+
+# Keep this set aligned with classify_primary(), classify_secondary(), and MANUAL.
+is_managed_list_name() {
+    case "$1" in
+        "World of Warcraft"|"Intune / Microsoft 365"|"Tailscale / Networking"|\
+        "macOS / Apple Admin"|"Security"|"AI / ML"|"Gaming / Game Servers"|\
+        "Static Sites / Blogs"|"Notes / Knowledge Base"|"Self-hosted / Homelab"|\
+        "Dotfiles / Config"|"DevOps / Infrastructure"|"CLI Tools"|"Windows Tools"|\
+        "Linux / Desktop"|"PHP"|"Ruby"|"Rust"|"Go"|"Miscellaneous"|\
+        "PowerShell"|"Python"|"Smartermail"|"terraform"|"Monitoring"|"github"|"AWS")
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+record_list_membership() {
+    local repo_id="$1" list_id="$2" existing
+    existing="${REPO_LIST_IDS[$repo_id]-}"
+    if [[ -n "$existing" ]]; then
+        REPO_LIST_IDS["$repo_id"]="${existing}"$'\n'"${list_id}"
+    else
+        REPO_LIST_IDS["$repo_id"]="$list_id"
+    fi
+    if [[ -v MANAGED_LIST_IDS["$list_id"] && ! -v CLASSIFIED_IDS["$repo_id"] ]]; then
+        CLASSIFIED_IDS["$repo_id"]=1
+        CLASSIFIED_COUNT=$((CLASSIFIED_COUNT + 1))
+    fi
+}
+
+fetch_list_items() {
+    local list_id="$1" cursor="" after="null" has_next="true"
+    local result page_total total_count=-1 page_count fetched_count=0 repo_id item_records
+    local -A seen_items=() seen_cursors=()
+
+    while [[ "$has_next" == "true" ]]; do
+        result=$(gh api graphql \
+            -f query='query($listId: ID!, $after: String) {
+              node(id: $listId) {
+                ... on UserList {
+                  items(first: 100, after: $after) {
+                    nodes { ... on Repository { id } }
+                    pageInfo { hasNextPage endCursor }
+                    totalCount
+                  }
+                }
+              }
+            }' \
+            -F "listId=${list_id}" \
+            -F "after=${after}") || {
+            printf "\nERROR: failed to fetch items for list '%s' from GitHub\n" "$list_id" >&2
+            return 1
+        }
+        jq -e '((.errors // []) | length == 0) and (.data.node.items.nodes | type == "array") and (.data.node.items.pageInfo.hasNextPage | type == "boolean") and (.data.node.items.totalCount | type == "number") and all(.data.node.items.nodes[]; (.id | type == "string") and (.id | length > 0))' <<< "$result" >/dev/null || {
+            printf "\nERROR: GitHub returned invalid items for list '%s'\n" "$list_id" >&2
+            return 1
+        }
+
+        page_total=$(jq -r '.data.node.items.totalCount' <<< "$result") || return 1
+        if [[ "$total_count" -eq -1 ]]; then
+            total_count="$page_total"
+        elif [[ "$page_total" -ne "$total_count" ]]; then
+            printf "\nERROR: GitHub returned inconsistent item totals for list '%s'\n" "$list_id" >&2
+            return 1
+        fi
+        item_records=$(jq -r '.data.node.items.nodes[].id' <<< "$result") || {
+            printf "\nERROR: could not extract item IDs for list '%s'\n" "$list_id" >&2
+            return 1
+        }
+        page_count=0
+        while IFS= read -r repo_id; do
+            [[ -z "$repo_id" ]] && continue
+            if [[ -v seen_items["$repo_id"] ]]; then
+                printf "\nERROR: duplicate item ID in list '%s'\n" "$list_id" >&2
+                return 1
+            fi
+            seen_items["$repo_id"]=1
+            record_list_membership "$repo_id" "$list_id"
+            page_count=$((page_count + 1))
+        done <<< "$item_records"
+
+        fetched_count=$((fetched_count + page_count))
+        has_next=$(jq -r '.data.node.items.pageInfo.hasNextPage' <<< "$result") || return 1
+        cursor=$(jq -r '.data.node.items.pageInfo.endCursor // ""' <<< "$result") || return 1
+        if [[ "$has_next" == "true" ]]; then
+            [[ -n "$cursor" ]] || {
+                printf "\nERROR: GitHub omitted the list-item pagination cursor for '%s'\n" "$list_id" >&2
+                return 1
+            }
+            if [[ -v seen_cursors["$cursor"] ]]; then
+                printf "\nERROR: GitHub repeated a list-item pagination cursor for '%s'\n" "$list_id" >&2
+                return 1
+            fi
+            seen_cursors["$cursor"]=1
+            after="$cursor"
+        fi
+    done
+
+    if [[ "$fetched_count" -ne "$total_count" ]]; then
+        printf "\nERROR: fetched %d of %d items for list '%s'\n" "$fetched_count" "$total_count" "$list_id" >&2
+        return 1
+    fi
+}
 
 fetch_lists() {
     printf "Fetching your lists..." >&2
-    local result
-    result=$(gh api graphql -f query='{
-      viewer {
-        lists(first: 50) {
-          nodes {
-            id
-            name
-            items(first: 100) {
-              nodes { ... on Repository { id } }
-            }
-          }
+    local after="null" cursor="" has_next="true" result page_total total_count=-1 page_count
+    local list_id list_name list_count=0 list_records
+    local -A seen_list_ids=() seen_list_names=() seen_cursors=()
+    CLASSIFIED_COUNT=0
+
+    while [[ "$has_next" == "true" ]]; do
+        result=$(gh api graphql \
+            -f query='query($after: String) {
+              viewer {
+                lists(first: 100, after: $after) {
+                  nodes { id name }
+                  pageInfo { hasNextPage endCursor }
+                  totalCount
+                }
+              }
+            }' \
+            -F "after=${after}") || {
+            printf "\nERROR: failed to fetch your lists from GitHub\n" >&2
+            return 1
         }
-      }
-    }')
+        jq -e '((.errors // []) | length == 0) and (.data.viewer.lists.nodes | type == "array") and (.data.viewer.lists.pageInfo.hasNextPage | type == "boolean") and (.data.viewer.lists.totalCount | type == "number") and all(.data.viewer.lists.nodes[]; (.id | type == "string" and length > 0) and (.name | type == "string" and length > 0))' <<< "$result" >/dev/null || {
+            printf "\nERROR: GitHub returned invalid list data\n" >&2
+            return 1
+        }
 
-    while IFS=$'\t' read -r lid lname; do
-        LIST_IDS["${lname}"]="${lid}"
-    done < <(echo "$result" | jq -r '.data.viewer.lists.nodes[] | (.id + "\t" + .name)')
+        page_total=$(jq -r '.data.viewer.lists.totalCount' <<< "$result") || return 1
+        if [[ "$total_count" -eq -1 ]]; then
+            total_count="$page_total"
+        elif [[ "$page_total" -ne "$total_count" ]]; then
+            printf "\nERROR: GitHub returned inconsistent list totals\n" >&2
+            return 1
+        fi
+        list_records=$(jq -r '.data.viewer.lists.nodes[] | [.id, .name] | @tsv' <<< "$result") || {
+            printf "\nERROR: could not extract user list records from GitHub response\n" >&2
+            return 1
+        }
+        page_count=0
+        while IFS=$'\t' read -r list_id list_name; do
+            [[ -z "$list_id" && -z "$list_name" ]] && continue
+            if [[ -v seen_list_ids["$list_id"] ]]; then
+                printf "\nERROR: GitHub returned a duplicate user list ID\n" >&2
+                return 1
+            fi
+            if [[ -v seen_list_names["$list_name"] ]]; then
+                printf "\nERROR: GitHub returned a duplicate user list name '%s'\n" "$list_name" >&2
+                return 1
+            fi
+            seen_list_ids["$list_id"]=1
+            seen_list_names["$list_name"]=1
+            LIST_IDS["$list_name"]="$list_id"
+            if is_managed_list_name "$list_name"; then
+                MANAGED_LIST_IDS["$list_id"]=1
+            fi
+            page_count=$((page_count + 1))
+            fetch_list_items "$list_id" || return 1
+        done <<< "$list_records"
 
-    while read -r repo_id; do
-        [[ -n "$repo_id" ]] && CLASSIFIED_IDS["$repo_id"]=1
-    done < <(echo "$result" | jq -r '.data.viewer.lists.nodes[].items.nodes[] | select(has("id")) | .id')
+        list_count=$((list_count + page_count))
+        has_next=$(jq -r '.data.viewer.lists.pageInfo.hasNextPage' <<< "$result") || return 1
+        cursor=$(jq -r '.data.viewer.lists.pageInfo.endCursor // ""' <<< "$result") || return 1
+        if [[ "$has_next" == "true" ]]; then
+            [[ -n "$cursor" ]] || {
+                printf "\nERROR: GitHub omitted the list pagination cursor\n" >&2
+                return 1
+            }
+            if [[ -v seen_cursors["$cursor"] ]]; then
+                printf "\nERROR: GitHub repeated a user-list pagination cursor\n" >&2
+                return 1
+            fi
+            seen_cursors["$cursor"]=1
+            after="$cursor"
+        fi
+    done
 
-    printf " %d lists, %d repos already classified\n" "${#LIST_IDS[@]}" "${#CLASSIFIED_IDS[@]}" >&2
+    if [[ "$list_count" -ne "$total_count" ]]; then
+        printf "\nERROR: fetched %d of %d user lists\n" "$list_count" "$total_count" >&2
+        return 1
+    fi
+    printf " %d lists, %d repos already classified\n" "$list_count" "$CLASSIFIED_COUNT" >&2
 }
 
 STARRED_FILE=""
-cleanup() { rm -f "${STARRED_FILE}"; }
+cleanup() {
+    if [[ -n "$STARRED_FILE" ]]; then
+        rm -f "$STARRED_FILE"
+    fi
+}
 trap cleanup EXIT
 
 fetch_starred() {
     printf "Fetching starred repos..." >&2
-    STARRED_FILE=$(mktemp)
-    local cursor="" has_next="true" count=0
+    STARRED_FILE=$(mktemp) || { printf "\nERROR: could not create temporary starred-repository file\n" >&2; return 1; }
+    local cursor="" after="null" has_next="true" count=0 result star_records page_count repo_json repo_id
+    local -A seen_starred_ids=() seen_cursors=()
 
     while [[ "$has_next" == "true" ]]; do
-        local after=""
-        [[ -n "$cursor" ]] && after=", after: \"$cursor\""
-        local result
-        result=$(gh api graphql -f query="{
-          viewer {
-            starredRepositories(first: 100${after}) {
-              nodes {
-                id nameWithOwner description
-                primaryLanguage { name }
-                repositoryTopics(first: 15) { nodes { topic { name } } }
+        result=$(gh api graphql \
+            -f query='query($after: String) {
+              viewer {
+                starredRepositories(first: 100, after: $after) {
+                  nodes {
+                    id nameWithOwner description
+                    primaryLanguage { name }
+                    repositoryTopics(first: 15) { nodes { topic { name } } }
+                  }
+                  pageInfo { hasNextPage endCursor }
+                }
               }
-              pageInfo { hasNextPage endCursor }
+            }' \
+            -F "after=${after}") || {
+            printf "\nERROR: failed to fetch starred repositories from GitHub\n" >&2
+            return 1
+        }
+        jq -e '((.errors // []) | length == 0) and (.data.viewer.starredRepositories.nodes | type == "array") and (.data.viewer.starredRepositories.pageInfo.hasNextPage | type == "boolean") and all(.data.viewer.starredRepositories.nodes[]; (.id | type == "string" and length > 0) and (.nameWithOwner | type == "string" and length > 0) and ((.description == null) or (.description | type == "string")) and ((.primaryLanguage == null) or (.primaryLanguage | type == "object")) and (.repositoryTopics.nodes | type == "array") and all(.repositoryTopics.nodes[]; (.topic.name | type == "string")))' <<< "$result" >/dev/null || {
+            printf "\nERROR: GitHub returned invalid starred repository data\n" >&2
+            return 1
+        }
+        star_records=$(jq -c '.data.viewer.starredRepositories.nodes[]' <<< "$result") || {
+            printf "\nERROR: could not extract starred repository records\n" >&2
+            return 1
+        }
+        page_count=0
+        while IFS= read -r repo_json; do
+            [[ -z "$repo_json" ]] && continue
+            repo_id=$(jq -er '.id | strings' <<< "$repo_json") || {
+                printf "\nERROR: could not extract starred repository ID\n" >&2
+                return 1
             }
-          }
-        }")
-        echo "$result" | jq -c '.data.viewer.starredRepositories.nodes[]' >> "$STARRED_FILE"
-        local n
-        n=$(echo "$result" | jq '.data.viewer.starredRepositories.nodes | length')
-        (( count += n ))
-        has_next=$(echo "$result" | jq -r '.data.viewer.starredRepositories.pageInfo.hasNextPage')
-        cursor=$(echo "$result" | jq -r '.data.viewer.starredRepositories.pageInfo.endCursor // ""')
+            if [[ -v seen_starred_ids["$repo_id"] ]]; then
+                printf "\nERROR: GitHub returned a duplicate starred repository ID\n" >&2
+                return 1
+            fi
+            seen_starred_ids["$repo_id"]=1
+            printf '%s\n' "$repo_json" >> "$STARRED_FILE" || return 1
+            page_count=$((page_count + 1))
+        done <<< "$star_records"
+        count=$((count + page_count))
+        has_next=$(jq -r '.data.viewer.starredRepositories.pageInfo.hasNextPage' <<< "$result") || return 1
+        cursor=$(jq -r '.data.viewer.starredRepositories.pageInfo.endCursor // ""' <<< "$result") || return 1
+        if [[ "$has_next" == "true" ]]; then
+            [[ -n "$cursor" ]] || {
+                printf "\nERROR: GitHub omitted the starred-repository pagination cursor\n" >&2
+                return 1
+            }
+            if [[ -v seen_cursors["$cursor"] ]]; then
+                printf "\nERROR: GitHub repeated a starred-repository pagination cursor\n" >&2
+                return 1
+            fi
+            seen_cursors["$cursor"]=1
+            after="$cursor"
+        fi
     done
 
     printf " %d starred repos\n" "$count" >&2
@@ -444,25 +643,44 @@ apply_lists() {
 # Main
 # ---------------------------------------------------------------------------
 main() {
-    fetch_lists
-    fetch_starred
+    fetch_lists || return 1
+    fetch_starred || return 1
 
     local total=0 processed=0 success=0 errors=0 skipped=0
 
     while IFS= read -r repo_json; do
         (( ++total ))
-        local repo_id
-        repo_id=$(echo "$repo_json" | jq -r '.id')
+        local repo_id repo_name
+        repo_id=$(jq -er '.id | strings' <<< "$repo_json") || {
+            printf "ERROR: could not extract a starred repository ID\n" >&2
+            return 1
+        }
 
         if [[ "$PROCESS_ALL" == "false" && -v CLASSIFIED_IDS["$repo_id"] ]]; then
             continue
         fi
         (( ++processed ))
 
-        _NAME=$(echo "$repo_json" | jq -r '.nameWithOwner | ascii_downcase')
-        _DESC=$(echo "$repo_json" | jq -r '.description // "" | ascii_downcase')
-        _LANG=$(echo "$repo_json" | jq -r '.primaryLanguage.name // ""')
-        _TOPICS=$(echo "$repo_json" | jq -r '.repositoryTopics.nodes[].topic.name | ascii_downcase')
+        repo_name=$(jq -er '.nameWithOwner | strings' <<< "$repo_json") || {
+            printf "ERROR: invalid starred repository name for %s\n" "$repo_id" >&2
+            return 1
+        }
+        _NAME=$(jq -er '.nameWithOwner | strings | ascii_downcase' <<< "$repo_json") || {
+            printf "ERROR: could not normalize starred repository name for %s\n" "$repo_id" >&2
+            return 1
+        }
+        _DESC=$(jq -er '(.description // "") | strings | ascii_downcase' <<< "$repo_json") || {
+            printf "ERROR: invalid starred repository description for %s\n" "$repo_id" >&2
+            return 1
+        }
+        _LANG=$(jq -er '(.primaryLanguage.name // "") | strings' <<< "$repo_json") || {
+            printf "ERROR: invalid starred repository language for %s\n" "$repo_id" >&2
+            return 1
+        }
+        _TOPICS=$(jq -er '[.repositoryTopics.nodes[]?.topic.name | strings | ascii_downcase] | join("\n")' <<< "$repo_json") || {
+            printf "ERROR: invalid starred repository topics for %s\n" "$repo_id" >&2
+            return 1
+        }
 
         local prim prim_id
         prim=$(classify_primary)
@@ -470,7 +688,7 @@ main() {
 
         if [[ -z "$prim_id" ]]; then
             printf "  ? %-52s → '%s' (list not found)\n" \
-                "$(echo "$repo_json" | jq -r '.nameWithOwner')" "$prim"
+                "$repo_name" "$prim"
             (( ++skipped ))
             continue
         fi
@@ -489,8 +707,16 @@ main() {
             fi
         done < <(classify_secondary)
 
-        local display_name
-        display_name=$(echo "$repo_json" | jq -r '.nameWithOwner')
+        local existing_list_id
+        while IFS= read -r existing_list_id; do
+            [[ -z "$existing_list_id" ]] && continue
+            if [[ ! -v MANAGED_LIST_IDS["$existing_list_id"] && ! -v seen["$existing_list_id"] ]]; then
+                all_ids+=("$existing_list_id")
+                seen["$existing_list_id"]=1
+            fi
+        done <<< "${REPO_LIST_IDS[$repo_id]-}"
+
+        local display_name="$repo_name"
 
         if [[ "$DRY_RUN" == "true" ]]; then
             printf "  → %-52s [%s]\n" "$display_name" "$labels"
@@ -518,7 +744,13 @@ main() {
     (( errors > 0  )) && printf ", %d failed"  "$errors"
     (( skipped > 0 )) && printf ", %d skipped" "$skipped"
     printf "\n"
-    [[ "$DRY_RUN" == "true" ]] && printf "Run without --dry-run to apply changes.\n"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf "Run without --dry-run to apply changes.\n"
+    fi
+    if (( errors > 0 )); then
+        return 1
+    fi
+    return 0
 }
 
 main

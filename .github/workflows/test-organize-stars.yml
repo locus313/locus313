@@ -1,0 +1,35 @@
+name: Test star organizer
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/test-organize-stars.yml
+      - scripts/organize-stars.sh
+      - tests/test_organize_stars.sh
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/test-organize-stars.yml
+      - scripts/organize-stars.sh
+      - tests/test_organize_stars.sh
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check shell syntax and lint
+        run: |
+          bash -n scripts/organize-stars.sh
+          bash -n tests/test_organize_stars.sh
+          shellcheck -S warning scripts/organize-stars.sh tests/test_organize_stars.sh
+
+      - name: Test mocked GitHub API behavior
+        run: bash tests/test_organize_stars.sh
